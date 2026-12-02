@@ -1,0 +1,14 @@
+# Managed by Ansible (inquiries-db). PostgreSQL only listens on localhost.
+# TYPE   DATABASE          USER            ADDRESS         METHOD
+
+# Local admin over the Unix socket (Ansible, psql as postgres)
+local    all               postgres                        peer
+local    all               all                             peer
+
+# Cloudflare Hyperdrive, arriving through cloudflared on this host: TLS required
+hostssl  inquiries         inquiry_writer  127.0.0.1/32    scram-sha-256
+hostssl  inquiries         inquiry_writer  ::1/128         scram-sha-256
+
+# NocoDB (Docker, host network) on this host
+host     nocodb,inquiries  nocodb_app      127.0.0.1/32    scram-sha-256
+host     nocodb,inquiries  nocodb_app      ::1/128         scram-sha-256

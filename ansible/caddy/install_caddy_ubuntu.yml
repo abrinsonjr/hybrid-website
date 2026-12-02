@@ -1,0 +1,297 @@
+---
+# Run: ansible-playbook -i inventory.ini -i inventory_azure.ini install_caddy_ubuntu.yml --ask-vault-pass
+# One origin only: add --limit caddy_home or --limit caddy_azure
+# Upgrade Caddy on purpose: add -e caddy_upgrade=true
+#
+# Every host in the [caddy] group is a Cloudflare-fronted origin serving the site.
+# Hosts in [caddy_home] also run the Cloudflare dynamic-DNS updater; [caddy_azure] has a
+# static IP whose A record is managed by terraform/azure-caddy.
+- name: Install Caddy (Cloudflare DNS plugin) as a Cloudflare origin
+  hosts: caddy
+  become: true
+
+  vars:
+    caddy_arch: amd64   # use arm64 for ARM servers
+    caddy_download_url: "https://caddyserver.com/api/download?os=linux&arch={{ caddy_arch }}&p=github.com/caddy-dns/cloudflare"
+    caddy_download_timeout: 300   # custom builds can take minutes
+    caddy_upgrade: false          # true re-downloads the latest build even if installed
+
+  # SSH keys are installed by Terraform (Proxmox: root; Azure: azureuser with sudo)
+  tasks:
+    - name: Install prerequisites
+      ansible.builtin.apt:
+        name: [curl, ca-certificates, jq, nftables]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Get Cloudflare's current IP ranges
+      ansible.builtin.uri:
+        url: "https://www.cloudflare.com/ips-{{ item }}"
+        return_content: true
+      register: cf_ranges
+      loop: [v4, v6]
+      check_mode: false
+      changed_when: false
+
+    - name: Store Cloudflare IP ranges
+      ansible.builtin.set_fact:
+        cloudflare_ipv4: "{{ cf_ranges.results[0].content.split() }}"
+        cloudflare_ipv6: "{{ cf_ranges.results[1].content.split() }}"
+
+    - name: Sanity-check the Cloudflare ranges
+      ansible.builtin.assert:
+        that:
+          - cloudflare_ipv4 | length > 5
+          - cloudflare_ipv6 | length > 3
+        fail_msg: Cloudflare IP list came back empty or short; not touching the firewall.
+
+    - name: Create caddy group
+      ansible.builtin.group:
+        name: caddy
+        system: true
+
+    - name: Create caddy user
+      ansible.builtin.user:
+        name: caddy
+        group: caddy
+        system: true
+        home: /var/lib/caddy
+        create_home: true
+        shell: /usr/sbin/nologin
+
+    - name: Create Caddy directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: caddy
+        group: caddy
+        mode: "0755"
+      loop:
+        - /etc/caddy
+        - /var/lib/caddy
+        - /var/log/caddy
+
+    - name: Check for existing Caddy with Cloudflare plugin
+      ansible.builtin.command: /usr/bin/caddy list-modules
+      register: caddy_modules
+      changed_when: false
+      failed_when: false
+
+    - name: Download Caddy with Cloudflare DNS plugin
+      ansible.builtin.get_url:
+        url: "{{ caddy_download_url }}"
+        dest: /usr/bin/caddy
+        mode: "0755"
+        owner: root
+        group: root
+        force: true
+        timeout: "{{ caddy_download_timeout }}"
+      register: caddy_dl
+      until: caddy_dl is succeeded
+      retries: 3
+      delay: 20
+      when: >-
+        caddy_upgrade | bool or
+        'dns.providers.cloudflare' not in (caddy_modules.stdout | default(''))
+      notify: Restart caddy
+
+    - name: Write Cloudflare credentials for Caddy
+      ansible.builtin.copy:
+        dest: /etc/caddy/caddy.env
+        owner: root
+        group: root
+        mode: "0600"   # systemd reads it as root before dropping to the caddy user
+        content: |
+          CF_API_TOKEN={{ vault_cloudflare_api_token }}
+      no_log: true
+      register: caddy_env
+      notify: Restart caddy   # environment is only read at start
+
+    - name: Install systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/caddy.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Caddy
+          Documentation=https://caddyserver.com/docs/
+          After=network.target network-online.target
+          Requires=network-online.target
+
+          [Service]
+          Type=notify
+          User=caddy
+          Group=caddy
+          EnvironmentFile=/etc/caddy/caddy.env
+          ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile
+          ExecReload=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force
+          TimeoutStopSec=5s
+          LimitNOFILE=1048576
+          PrivateTmp=true
+          ProtectSystem=full
+          AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+
+          [Install]
+          WantedBy=multi-user.target
+      register: caddy_unit
+      notify:
+        - Reload systemd
+        - Restart caddy
+
+    - name: Create web root
+      ansible.builtin.file:
+        path: /var/www/html
+        state: directory
+        owner: caddy
+        group: caddy
+        mode: "0755"
+
+    - name: Deploy website files
+      ansible.builtin.copy:
+        src: files/site/
+        dest: /var/www/html/
+        owner: caddy
+        group: caddy
+        mode: "u=rwX,g=rX,o=rX"
+
+    - name: Deploy Caddyfile
+      ansible.builtin.template:
+        src: templates/Caddyfile.j2
+        dest: /etc/caddy/Caddyfile
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload caddy
+
+    # ---- Firewall: web ports only from Cloudflare (and the admin networks) ----
+
+    - name: Deploy nftables rules
+      ansible.builtin.template:
+        src: templates/nftables.conf.j2
+        dest: /etc/nftables.conf
+        owner: root
+        group: root
+        mode: "0644"
+        validate: nft -c -f %s
+      when: firewall_enabled | default(true) | bool
+      notify: Reload nftables
+
+    - name: Enable nftables
+      ansible.builtin.systemd:
+        name: nftables
+        enabled: true
+        state: started
+      when: firewall_enabled | default(true) | bool
+
+    # ---- Dynamic DNS (home only): keeps this host's A record pointed at the current public IP ----
+
+    - name: Install Cloudflare DDNS script
+      ansible.builtin.copy:
+        src: files/cf-ddns.sh
+        dest: /usr/local/bin/cf-ddns.sh
+        owner: root
+        group: root
+        mode: "0755"
+      when: ddns_enabled | default(false) | bool
+
+    - name: Write DDNS settings
+      ansible.builtin.copy:
+        dest: /etc/cf-ddns.env
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          CF_API_TOKEN={{ vault_cloudflare_api_token }}
+          CF_ZONE={{ cloudflare_zone }}
+          CF_RECORD={{ ddns_record }}
+          CF_COMMENT={{ ddns_comment }}
+      no_log: true
+      when: ddns_enabled | default(false) | bool
+
+    - name: Install DDNS service and timer
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: cf-ddns.service
+          content: |
+            [Unit]
+            Description=Update Cloudflare A record with this site's public IP
+            After=network-online.target
+            Wants=network-online.target
+
+            [Service]
+            Type=oneshot
+            EnvironmentFile=/etc/cf-ddns.env
+            ExecStart=/usr/local/bin/cf-ddns.sh
+            DynamicUser=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            NoNewPrivileges=yes
+        - name: cf-ddns.timer
+          content: |
+            [Unit]
+            Description=Run Cloudflare DDNS update every 5 minutes
+
+            [Timer]
+            OnBootSec=1min
+            OnUnitActiveSec=5min
+
+            [Install]
+            WantedBy=timers.target
+      loop_control:
+        label: "{{ item.name }}"
+      when: ddns_enabled | default(false) | bool
+      notify: Reload systemd
+
+    - name: Flush handlers before starting services
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start Caddy
+      ansible.builtin.systemd:
+        name: caddy
+        enabled: true
+        state: started
+
+    - name: Enable DDNS timer
+      ansible.builtin.systemd:
+        name: cf-ddns.timer
+        enabled: true
+        state: started
+      when: ddns_enabled | default(false) | bool
+
+    - name: Run DDNS once now
+      ansible.builtin.systemd:
+        name: cf-ddns.service
+        state: started
+      when: ddns_enabled | default(false) | bool
+      changed_when: false
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    # Skipped when a restart is already coming, so Caddy isn't bounced twice
+    - name: Reload caddy
+      ansible.builtin.systemd:
+        name: caddy
+        state: reloaded
+      when: not (caddy_dl is changed or caddy_unit is changed or caddy_env is changed)
+
+    - name: Restart caddy
+      ansible.builtin.systemd:
+        name: caddy
+        state: restarted
+
+    - name: Reload nftables
+      ansible.builtin.systemd:
+        name: nftables
+        state: restarted

@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "inquiry-worker",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Only form submissions hit the Worker; everything else still goes to the Caddy origins.
+  "routes": [{ "pattern": "example.com/api/inquiry", "zone_name": "example.com" }],
+  "workers_dev": false,
+
+  // IDs come from `wrangler hyperdrive create` and `wrangler kv namespace create` (see docs/setup-inquiry-form.md)
+  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "REPLACE_WITH_HYPERDRIVE_ID" }],
+  "kv_namespaces": [{ "binding": "OUTBOX", "id": "REPLACE_WITH_KV_NAMESPACE_ID" }],
+
+  "vars": {
+    "ALLOWED_ORIGINS": "https://example.com",
+    "NTFY_TITLE": "New website inquiry"
+  },
+
+  // Retry queued inquiries every 10 minutes
+  "triggers": { "crons": ["*/10 * * * *"] },
+
+  // Secrets (`npx wrangler secret put <NAME>`): TURNSTILE_SECRET, NTFY_TOPIC, optional NTFY_TOKEN
+  "observability": { "enabled": true }
+}

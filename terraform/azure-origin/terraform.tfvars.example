@@ -1,0 +1,24 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+# Auth: `az login`, and export CLOUDFLARE_API_TOKEN (DNS edit for the zone) before plan/apply.
+
+subscription_id = "00000000-0000-0000-0000-000000000000"
+location        = "eastus"
+
+# Existing hub VNet that the site-to-site OpenVPN tunnel already reaches
+vnet_resource_group = "rg-network"
+vnet_name           = "vnet-hub"          # address space 10.20.0.0/22 in the examples
+
+# New subnet for the Caddy VM, with a route back to home via the tunnel endpoint VM
+caddy_subnet_prefix = "10.20.2.0/24"
+# private_ip        = "10.20.2.4"
+vpn_gateway_ip      = "10.20.1.4"         # tunnel endpoint VM's eth0
+home_network_cidrs  = ["10.10.0.0/24", "10.99.0.0/24"]   # home LAN, OpenVPN tunnel network
+
+# Where SSH from your Ansible machine arrives from (across the tunnel)
+admin_source_cidrs = ["10.10.0.0/24", "10.99.0.0/24"]
+
+cloudflare_zone_id = "00000000000000000000000000000000"
+site_domain        = "example.com"
+
+# false until Caddy on the VM is serving; then true and apply again
+publish_dns = false

@@ -1,0 +1,3 @@
+# Normally written by terraform/proxmox-inquiries-db
+[inquiries_db]
+10.10.0.132 ansible_user=root

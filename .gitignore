@@ -1,0 +1,24 @@
+# ---- Never commit: real values and secrets live in these ----
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform/
+crash.log
+
+vault.yml
+inventory.ini
+inventory_azure.ini
+pki/
+
+.cloudflare-token
+.env
+.env.*
+
+# ---- Tooling ----
+node_modules/
+.wrangler/
+.dev.vars
+*.log
+.DS_Store
+Thumbs.db

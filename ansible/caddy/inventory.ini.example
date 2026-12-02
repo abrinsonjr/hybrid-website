@@ -1,0 +1,12 @@
+# Normally written by terraform/proxmox-caddy (inventory.ini) and terraform/azure-origin (inventory_azure.ini).
+# Run with: ansible-playbook -i inventory.ini -i inventory_azure.ini install_caddy_ubuntu.yml --ask-vault-pass
+
+[caddy_home]
+10.10.0.130 ansible_user=root
+
+[caddy_azure]
+10.20.2.4 ansible_user=azureuser
+
+[caddy:children]
+caddy_home
+caddy_azure

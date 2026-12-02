@@ -1,0 +1,51 @@
+#!/usr/sbin/nft -f
+# Managed by Ansible. Web ports only from Cloudflare and the admin networks.
+# Locked out? From the Proxmox host: pct enter <container id>, then: nft flush ruleset
+flush ruleset
+
+table inet filter {
+	set cloudflare_v4 {
+		type ipv4_addr
+		flags interval
+		elements = { {{ cloudflare_ipv4 | join(', ') }} }
+	}
+
+	set cloudflare_v6 {
+		type ipv6_addr
+		flags interval
+		elements = { {{ cloudflare_ipv6 | join(', ') }} }
+	}
+
+	set admin_v4 {
+		type ipv4_addr
+		flags interval
+		elements = { {{ admin_cidrs | join(', ') }} }
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+
+		ct state established,related accept
+		ct state invalid drop
+		iif "lo" accept
+		meta l4proto { icmp, ipv6-icmp } accept
+
+		# DHCP lease renewals (Azure VMs get their address by DHCP)
+		udp sport 67 udp dport 68 accept
+
+		# SSH and direct web access from the LAN / VPN
+		ip saddr @admin_v4 tcp dport { 22, 80, 443 } accept
+
+		# Public web traffic only via Cloudflare
+		ip saddr @cloudflare_v4 tcp dport { 80, 443 } accept
+		ip6 saddr @cloudflare_v6 tcp dport { 80, 443 } accept
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+	}
+}

@@ -1,0 +1,4 @@
+---
+# Azure origin: static public IP, A record managed by Terraform (terraform/azure-origin),
+# so no dynamic-DNS updater here.
+ddns_enabled: false

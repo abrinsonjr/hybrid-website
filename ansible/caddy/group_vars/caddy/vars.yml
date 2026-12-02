@@ -1,0 +1,16 @@
+---
+# Shared by every Cloudflare origin (home and Azure).
+# The Cloudflare API token lives in vault.yml as vault_cloudflare_api_token.
+site_domain: example.com
+cloudflare_zone: example.com
+# Contact address for the ACME (Let's Encrypt) account
+acme_email: admin@example.com
+
+# Networks allowed to SSH in and to reach the web ports directly (not via Cloudflare).
+# Must include wherever Ansible's SSH appears to come from on the Azure side:
+# the home LAN if the tunnel routes it, or the OpenVPN server/tunnel IP if it NATs.
+admin_cidrs:
+  - 10.10.0.0/24
+
+# Set false to skip the nftables firewall entirely
+firewall_enabled: true

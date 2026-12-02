@@ -1,0 +1,29 @@
+---
+# Secrets live in vault.yml (create it with: bash make-vault.sh)
+
+# Networks allowed to SSH in and open NocoDB: home LAN and the OpenVPN tunnel
+admin_cidrs:
+  - 10.10.0.0/24
+  - 10.99.0.0/24
+
+# PostgreSQL TLS (private CA generated on the host; ca.crt is copied back to ./pki/)
+pg_pki_dir: /etc/postgresql/pki
+pg_server_cert_sans:
+  - "DNS:localhost"
+  - "IP:127.0.0.1"
+  - "IP:::1"
+  - "DNS:{{ ansible_facts['hostname'] }}"
+  - "IP:{{ ansible_host | default(inventory_hostname) }}"
+
+# NocoDB
+nocodb_image: nocodb/nocodb:2026.10.1   # pinned release; bump deliberately
+nocodb_port: 8080
+
+# cloudflared (.deb from Cloudflare's GitHub releases)
+cloudflared_deb_url: https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+cloudflared_upgrade: false   # -e cloudflared_upgrade=true to reinstall the latest
+
+# Nightly pg_dump of both databases
+backup_dir: /var/backups/postgresql
+backup_keep_days: 14
+backup_time: "*-*-* 02:30:00"

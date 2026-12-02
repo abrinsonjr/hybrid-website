@@ -1,0 +1,28 @@
+#!/usr/sbin/nft -f
+# Managed by Ansible (inquiries-db).
+# Only this table is replaced on reload, so other tables (e.g. iptables-nft) are left alone.
+# Locked out? From the Proxmox host: pct enter <container id>, then: nft delete table inet inquiries_fw
+
+table inet inquiries_fw
+delete table inet inquiries_fw
+
+table inet inquiries_fw {
+	set admin_v4 {
+		type ipv4_addr
+		flags interval
+		elements = { {{ admin_cidrs | join(', ') }} }
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+
+		ct state established,related accept
+		ct state invalid drop
+		iif "lo" accept
+		meta l4proto { icmp, ipv6-icmp } accept
+
+		# SSH and NocoDB from the LAN / VPN only. PostgreSQL listens on localhost and is never exposed;
+		# cloudflared connects out to Cloudflare, so nothing inbound is needed for the Worker.
+		ip saddr @admin_v4 tcp dport { 22, {{ nocodb_port }} } accept
+	}
+}

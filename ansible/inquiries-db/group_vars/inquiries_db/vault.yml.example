@@ -1,0 +1,7 @@
+---
+# Don't copy this by hand: `bash make-vault.sh` generates vault.yml with random secrets and encrypts it.
+# Shown here only so the variable names are documented.
+vault_pg_writer_password: "REPLACE_ME"    # insert-only DB user used by Hyperdrive
+vault_pg_nocodb_password: "REPLACE_ME"    # NocoDB's DB user
+vault_nocodb_jwt_secret: "REPLACE_ME"
+vault_cloudflared_token: ""               # tunnel token from Cloudflare (Workers VPC > Tunnels)

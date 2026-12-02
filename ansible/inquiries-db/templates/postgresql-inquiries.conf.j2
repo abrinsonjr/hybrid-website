@@ -1,0 +1,13 @@
+# Managed by Ansible (inquiries-db)
+listen_addresses = 'localhost'
+password_encryption = 'scram-sha-256'
+
+ssl = on
+ssl_cert_file = '{{ pg_pki_dir }}/server.crt'
+ssl_key_file = '{{ pg_pki_dir }}/server.key'
+ssl_ca_file = '{{ pg_pki_dir }}/ca.crt'
+ssl_min_protocol_version = 'TLSv1.2'
+
+# Small container: modest memory
+shared_buffers = 128MB
+max_connections = 50

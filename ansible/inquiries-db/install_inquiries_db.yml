@@ -1,0 +1,445 @@
+---
+# Inquiry form backend: PostgreSQL (TLS, localhost only), NocoDB, cloudflared, firewall, nightly backups.
+#
+# First time:  ansible-galaxy collection install -r requirements.yml
+#              bash make-vault.sh
+# Run:         ansible-playbook -i inventory.ini install_inquiries_db.yml --ask-vault-pass
+- name: Inquiries database
+  hosts: inquiries_db
+  become: true
+
+  tasks:
+    - name: Install packages
+      ansible.builtin.apt:
+        name:
+          - postgresql
+          - python3-psycopg2
+          - python3-cryptography
+          - nftables
+          - docker.io
+          - curl
+          - ca-certificates
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Find the PostgreSQL cluster version
+      ansible.builtin.command: pg_lsclusters --no-header
+      register: pg_clusters
+      changed_when: false
+
+    - name: Set PostgreSQL paths
+      ansible.builtin.set_fact:
+        pg_version: "{{ pg_clusters.stdout_lines[0].split()[0] }}"
+        pg_conf_dir: "/etc/postgresql/{{ pg_clusters.stdout_lines[0].split()[0] }}/main"
+
+    # ---------------- TLS: private CA on this host; Cloudflare gets ca.crt ----------------
+
+    - name: PKI directory
+      ansible.builtin.file:
+        path: "{{ pg_pki_dir }}"
+        state: directory
+        owner: root
+        group: postgres
+        mode: "0750"
+
+    - name: CA private key (never leaves this host)
+      community.crypto.openssl_privatekey:
+        path: "{{ pg_pki_dir }}/ca.key"
+        type: RSA
+        size: 3072
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: CA signing request
+      community.crypto.openssl_csr_pipe:
+        privatekey_path: "{{ pg_pki_dir }}/ca.key"
+        common_name: "inquiries-db private CA"
+        use_common_name_for_san: false
+        basic_constraints: ["CA:TRUE"]
+        basic_constraints_critical: true
+        key_usage: [keyCertSign, cRLSign]
+        key_usage_critical: true
+      register: ca_csr
+      changed_when: false
+
+    - name: CA certificate (10 years)
+      community.crypto.x509_certificate:
+        path: "{{ pg_pki_dir }}/ca.crt"
+        csr_content: "{{ ca_csr.csr }}"
+        privatekey_path: "{{ pg_pki_dir }}/ca.key"
+        provider: selfsigned
+        selfsigned_not_after: "+3650d"
+        owner: root
+        group: postgres
+        mode: "0644"
+
+    - name: Server private key
+      community.crypto.openssl_privatekey:
+        path: "{{ pg_pki_dir }}/server.key"
+        type: RSA
+        size: 2048
+        owner: postgres
+        group: postgres
+        mode: "0600"
+
+    - name: Server signing request
+      community.crypto.openssl_csr_pipe:
+        privatekey_path: "{{ pg_pki_dir }}/server.key"
+        common_name: "{{ ansible_facts['hostname'] }}"
+        subject_alt_name: "{{ pg_server_cert_sans }}"
+        key_usage: [digitalSignature, keyEncipherment]
+        extended_key_usage: [serverAuth]
+      register: server_csr
+      changed_when: false
+
+    - name: Server certificate signed by the CA
+      community.crypto.x509_certificate:
+        path: "{{ pg_pki_dir }}/server.crt"
+        csr_content: "{{ server_csr.csr }}"
+        provider: ownca
+        ownca_path: "{{ pg_pki_dir }}/ca.crt"
+        ownca_privatekey_path: "{{ pg_pki_dir }}/ca.key"
+        ownca_not_after: "+825d"
+        owner: postgres
+        group: postgres
+        mode: "0644"
+      notify: Restart postgresql
+
+    - name: Copy the CA certificate back here (uploaded to Cloudflare with wrangler)
+      ansible.builtin.fetch:
+        src: "{{ pg_pki_dir }}/ca.crt"
+        dest: "{{ playbook_dir }}/pki/inquiries-db-ca.crt"
+        flat: true
+
+    # ---------------- PostgreSQL ----------------
+
+    - name: PostgreSQL conf.d directory
+      ansible.builtin.file:
+        path: "{{ pg_conf_dir }}/conf.d"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0755"
+
+    - name: PostgreSQL settings (localhost only, TLS)
+      ansible.builtin.template:
+        src: templates/postgresql-inquiries.conf.j2
+        dest: "{{ pg_conf_dir }}/conf.d/90-inquiries.conf"
+        owner: postgres
+        group: postgres
+        mode: "0644"
+      notify: Restart postgresql
+
+    - name: Client authentication rules
+      ansible.builtin.template:
+        src: templates/pg_hba.conf.j2
+        dest: "{{ pg_conf_dir }}/pg_hba.conf"
+        owner: postgres
+        group: postgres
+        mode: "0640"
+      notify: Reload postgresql
+
+    - name: Apply PostgreSQL changes before creating users
+      ansible.builtin.meta: flush_handlers
+
+    - name: PostgreSQL running
+      ansible.builtin.systemd:
+        name: postgresql
+        enabled: true
+        state: started
+
+    - name: Database users
+      community.postgresql.postgresql_user:
+        name: "{{ item.name }}"
+        password: "{{ item.password }}"
+      loop:
+        - { name: inquiry_writer, password: "{{ vault_pg_writer_password }}" }
+        - { name: nocodb_app, password: "{{ vault_pg_nocodb_password }}" }
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+      become_user: postgres
+
+    - name: Databases
+      community.postgresql.postgresql_db:
+        name: "{{ item.name }}"
+        owner: "{{ item.owner }}"
+      loop:
+        - { name: inquiries, owner: postgres }
+        - { name: nocodb, owner: nocodb_app }   # NocoDB's own settings/metadata
+      become_user: postgres
+
+    - name: Schema file
+      ansible.builtin.copy:
+        src: files/schema.sql
+        dest: /etc/postgresql/inquiries-schema.sql
+        owner: postgres
+        group: postgres
+        mode: "0644"
+
+    - name: Apply schema and permissions (idempotent)
+      community.postgresql.postgresql_script:
+        login_db: inquiries
+        path: /etc/postgresql/inquiries-schema.sql
+      become_user: postgres
+      changed_when: false
+
+    # ---------------- cloudflared (skipped until the tunnel token is in the vault) ----------------
+
+    - name: Is cloudflared installed?
+      ansible.builtin.stat:
+        path: /usr/bin/cloudflared
+      register: cloudflared_bin
+      when: vault_cloudflared_token | length > 0
+
+    - name: Install cloudflared
+      ansible.builtin.apt:
+        deb: "{{ cloudflared_deb_url }}"
+      when:
+        - vault_cloudflared_token | length > 0
+        - (not cloudflared_bin.stat.exists) or (cloudflared_upgrade | bool)
+      notify: Restart cloudflared
+
+    - name: cloudflared settings directory
+      ansible.builtin.file:
+        path: /etc/cloudflared
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      when: vault_cloudflared_token | length > 0
+
+    - name: Tunnel token
+      ansible.builtin.copy:
+        dest: /etc/cloudflared/tunnel.env
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          TUNNEL_TOKEN={{ vault_cloudflared_token }}
+      no_log: true
+      when: vault_cloudflared_token | length > 0
+      notify: Restart cloudflared
+
+    - name: cloudflared service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/cloudflared.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Cloudflare Tunnel (Workers VPC -> PostgreSQL on localhost)
+          After=network-online.target postgresql.service
+          Wants=network-online.target
+
+          [Service]
+          EnvironmentFile=/etc/cloudflared/tunnel.env
+          ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel run
+          Restart=on-failure
+          RestartSec=5s
+          DynamicUser=yes
+          ProtectSystem=strict
+          ProtectHome=yes
+          NoNewPrivileges=yes
+
+          [Install]
+          WantedBy=multi-user.target
+      when: vault_cloudflared_token | length > 0
+      notify:
+        - Reload systemd
+        - Restart cloudflared
+
+    # ---------------- NocoDB (Docker, host network, talks to PostgreSQL on localhost) ----------------
+
+    - name: Docker settings directory
+      ansible.builtin.file:
+        path: /etc/docker
+        state: directory
+        mode: "0755"
+
+    - name: Docker must not manage the firewall (NocoDB uses host networking; nftables is ours)
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        mode: "0644"
+        content: |
+          {"iptables": false, "ip6tables": false}
+      notify: Restart docker
+
+    - name: Docker running
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: NocoDB settings directory
+      ansible.builtin.file:
+        path: /etc/nocodb
+        state: directory
+        mode: "0700"
+
+    - name: NocoDB environment
+      ansible.builtin.copy:
+        dest: /etc/nocodb/nocodb.env
+        mode: "0600"
+        content: |
+          NC_DB=pg://127.0.0.1:5432?u=nocodb_app&p={{ vault_pg_nocodb_password }}&d=nocodb
+          NC_AUTH_JWT_SECRET={{ vault_nocodb_jwt_secret }}
+          NC_DISABLE_TELE=true
+          # The inquiries database is on this same host (127.0.0.1); NocoDB blocks local addresses by default
+          NC_ALLOW_LOCAL_EXTERNAL_DBS=true
+          PORT={{ nocodb_port }}
+      no_log: true
+      notify: Restart nocodb
+
+    - name: NocoDB service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/nocodb.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=NocoDB (inquiries UI)
+          After=docker.service postgresql.service
+          Requires=docker.service
+
+          [Service]
+          ExecStartPre=-/usr/bin/docker rm -f nocodb
+          ExecStart=/usr/bin/docker run --rm --name nocodb --network host --env-file /etc/nocodb/nocodb.env -v nocodb-data:/usr/app/data {{ nocodb_image }}
+          ExecStop=/usr/bin/docker stop nocodb
+          Restart=always
+          RestartSec=10s
+          TimeoutStartSec=0
+
+          [Install]
+          WantedBy=multi-user.target
+      notify:
+        - Reload systemd
+        - Restart nocodb
+
+    # ---------------- Firewall ----------------
+
+    - name: nftables rules
+      ansible.builtin.template:
+        src: templates/nftables.conf.j2
+        dest: /etc/nftables.conf
+        owner: root
+        group: root
+        mode: "0644"
+        validate: nft -c -f %s
+      notify: Reload nftables
+
+    - name: nftables enabled
+      ansible.builtin.systemd:
+        name: nftables
+        enabled: true
+        state: started
+
+    # ---------------- Nightly backups ----------------
+
+    - name: Backup directory
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0700"
+
+    - name: Backup script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/pg-backup-inquiries
+        mode: "0755"
+        content: |
+          #!/usr/bin/env bash
+          # Managed by Ansible. Dumps both databases; restore with pg_restore.
+          set -euo pipefail
+          stamp=$(date +%Y%m%d-%H%M%S)
+          for db in inquiries nocodb; do
+            pg_dump -Fc -d "$db" -f "{{ backup_dir }}/$db-$stamp.dump"
+          done
+          find "{{ backup_dir }}" -name '*.dump' -mtime +{{ backup_keep_days }} -delete
+
+    - name: Backup service and timer
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - name: pg-backup-inquiries.service
+          content: |
+            [Unit]
+            Description=Dump the inquiries and nocodb databases
+
+            [Service]
+            Type=oneshot
+            User=postgres
+            ExecStart=/usr/local/sbin/pg-backup-inquiries
+        - name: pg-backup-inquiries.timer
+          content: |
+            [Unit]
+            Description=Nightly PostgreSQL backup
+
+            [Timer]
+            OnCalendar={{ backup_time }}
+            Persistent=true
+
+            [Install]
+            WantedBy=timers.target
+      loop_control:
+        label: "{{ item.name }}"
+      notify: Reload systemd
+
+    - name: Start services
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable services
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: "{{ ['nocodb', 'pg-backup-inquiries.timer'] + (['cloudflared'] if vault_cloudflared_token | length > 0 else []) }}"
+
+    - name: Next steps
+      ansible.builtin.debug:
+        msg:
+          - "NocoDB: http://{{ ansible_host | default(inventory_hostname) }}:{{ nocodb_port }} (first visit creates the admin account; may take a minute to start)"
+          - "CA certificate for Cloudflare: pki/inquiries-db-ca.crt"
+          - "{{ 'cloudflared: running' if vault_cloudflared_token | length > 0 else 'cloudflared: skipped (add vault_cloudflared_token, then rerun)' }}"
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart postgresql
+      ansible.builtin.systemd:
+        name: postgresql
+        state: restarted
+
+    - name: Reload postgresql
+      ansible.builtin.systemd:
+        name: postgresql
+        state: reloaded
+
+    - name: Restart cloudflared
+      ansible.builtin.systemd:
+        name: cloudflared
+        state: restarted
+        daemon_reload: true
+
+    - name: Restart docker
+      ansible.builtin.systemd:
+        name: docker
+        state: restarted
+
+    - name: Restart nocodb
+      ansible.builtin.systemd:
+        name: nocodb
+        state: restarted
+        daemon_reload: true
+
+    - name: Reload nftables
+      ansible.builtin.systemd:
+        name: nftables
+        state: restarted

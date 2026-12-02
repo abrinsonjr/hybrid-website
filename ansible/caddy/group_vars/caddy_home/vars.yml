@@ -1,0 +1,6 @@
+---
+# Home has a changing public IP, so it keeps its own A record current.
+ddns_enabled: true
+ddns_record: example.com
+# Marks which A record belongs to home (the Azure origin gets a different comment)
+ddns_comment: caddy-home

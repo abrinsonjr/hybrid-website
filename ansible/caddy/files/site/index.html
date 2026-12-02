@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Example Co.: Contact</title>
+  <style>
+    :root { --bg:#f7f7f5; --fg:#1d1f22; --muted:#5f6670; --card:#fff; --line:#dcdfe3; --accent:#2f6fde; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg:#14161a; --fg:#e8eaed; --muted:#a2a9b3; --card:#1c1f24; --line:#2c3138; --accent:#6b9cff; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+    main { max-width: 640px; margin: 0 auto; padding: 48px 16px; }
+    h1 { font-size: 28px; margin: 0 0 4px; }
+    p.lead { color: var(--muted); margin: 0 0 28px; }
+    form { display: grid; gap: 14px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 24px; }
+    label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
+    input, select, textarea { font: inherit; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
+    textarea { min-height: 120px; resize: vertical; }
+    button { font: inherit; font-weight: 600; padding: 11px 16px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer; }
+    button:disabled { opacity: .65; cursor: default; }
+    .hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
+    .form-status { font-size: 14px; margin: 0; min-height: 1.2em; }
+    .form-status.ok { color: #2e9d5b; }
+    .form-status.err { color: #d9534f; }
+    footer { color: var(--muted); font-size: 13px; margin-top: 24px; }
+  </style>
+  <!-- Cloudflare Turnstile (spam protection) -->
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+</head>
+<body>
+  <main>
+    <h1>Start a project</h1>
+    <p class="lead">Demo page for the inquiry pipeline: this form posts to a Cloudflare Worker, which stores the inquiry in a self-hosted PostgreSQL database.</p>
+
+    <form id="inquiryForm" onsubmit="handleSubmit(event)">
+      <!-- Honeypot: hidden from people; bots that fill it are ignored -->
+      <div class="hp" aria-hidden="true">
+        <label>Website <input name="website" tabindex="-1" autocomplete="off" /></label>
+      </div>
+      <label>Name <input name="name" required maxlength="200" autocomplete="name" /></label>
+      <label>Email <input name="email" type="email" required maxlength="320" autocomplete="email" /></label>
+      <label>Service area
+        <select name="service">
+          <option value="">Choose one (optional)</option>
+          <option>Data Migration</option>
+          <option>Cloud Infrastructure</option>
+          <option>Backup &amp; Disaster Recovery</option>
+          <option>Security Hardening</option>
+          <option>Identity Management</option>
+          <option>Workflow Automation</option>
+          <option>Not sure — let's talk</option>
+        </select>
+      </label>
+      <label>Message <textarea name="message" required maxlength="5000"></textarea></label>
+      <!-- Your Turnstile site key (public) from the Cloudflare dashboard -->
+      <div class="cf-turnstile" data-sitekey="REPLACE_WITH_TURNSTILE_SITE_KEY" data-theme="auto" data-appearance="interaction-only"></div>
+      <button type="submit">Send inquiry</button>
+      <p class="form-status" role="status" aria-live="polite"></p>
+    </form>
+
+    <footer>Served by Caddy behind Cloudflare. Check the <code>x-served-by</code> response header to see which origin answered.</footer>
+  </main>
+
+  <script>
+    // Contact form -> Cloudflare Worker at /api/inquiry
+    async function handleSubmit(e) {
+      e.preventDefault();
+      const form = e.target;
+      const btn = form.querySelector('button[type="submit"]');
+      const status = form.querySelector(".form-status");
+      const label = btn.dataset.label || (btn.dataset.label = btn.textContent);
+
+      btn.disabled = true;
+      btn.textContent = "Sending…";
+      status.textContent = "";
+      status.className = "form-status";
+
+      try {
+        const res = await fetch("/api/inquiry", { method: "POST", body: new FormData(form) });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) {
+          form.reset();
+          btn.textContent = "Sent ✓";            // stays disabled to prevent duplicates
+          status.textContent = "Thanks, your inquiry was sent. We'll be in touch soon.";
+          status.classList.add("ok");
+          return;
+        }
+        throw new Error(data.error || "");
+      } catch (err) {
+        const msg = err instanceof TypeError ? "" : err.message;   // TypeError = network failure
+        status.textContent = msg || "Sorry, that didn't go through. Please try again.";
+        status.classList.add("err");
+        btn.disabled = false;
+        btn.textContent = label;
+      } finally {
+        if (window.turnstile) window.turnstile.reset();
+      }
+    }
+  </script>
+</body>
+</html>

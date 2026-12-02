@@ -1,0 +1,20 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+pve_endpoint  = "https://pve.example.lan:8006/"
+pve_node      = "pve1"
+pve_api_token = "automation@pve!provider=00000000-0000-0000-0000-000000000000"
+root_password = "change-me"
+
+ipv4_address = "10.10.0.132/24"
+ipv4_gateway = "10.10.0.1"
+dns_servers  = ["1.1.1.1", "9.9.9.9"]
+
+# Optional overrides (defaults shown)
+# vm_id               = null                       # null = next free Proxmox ID
+# hostname            = "inquiries-db"
+# cores               = 2
+# memory_mb           = 2048
+# disk_gb             = 16
+# ssh_public_key_path = "~/.ssh/id_ed25519.pub"
+# template_file_id    = "local:vztmpl/ubuntu-26.04-standard_26.04-1_amd64.tar.zst"
+# datastore_id        = "local-lvm"
+# bridge              = "vmbr0"

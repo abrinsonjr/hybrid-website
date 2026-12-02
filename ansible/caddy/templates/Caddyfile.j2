@@ -1,0 +1,41 @@
+{
+	email {{ acme_email }}
+
+	# Requests arrive via Cloudflare: trust its ranges so logs show the real visitor IP
+	servers {
+		trusted_proxies static {{ (cloudflare_ipv4 + cloudflare_ipv6) | join(' ') }}
+		client_ip_headers CF-Connecting-IP X-Forwarded-For
+	}
+}
+
+# Certificates via Cloudflare DNS challenge; token comes from /etc/caddy/caddy.env
+(cloudflare_tls) {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+}
+
+{{ site_domain }} {
+	import cloudflare_tls
+
+	encode zstd gzip
+
+	# Let browsers keep static assets for a week; HTML stays uncached
+	@static path *.webp *.avif *.jpg *.jpeg *.png *.gif *.svg *.ico *.css *.js *.woff *.woff2
+	header @static Cache-Control "public, max-age=604800"
+
+	# Shows which origin answered (check with: curl -sI https://{{ site_domain }})
+	header X-Served-By {{ ansible_facts['hostname'] }}
+
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 10MiB
+			roll_keep 5
+			roll_keep_for 720h
+		}
+	}
+
+	root * /var/www/html/
+	file_server
+}
+
